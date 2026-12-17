@@ -1,8 +1,67 @@
-"""Deterministic Pump.fun replay/v2 strategy. No external I/O except JSON lines."""
-import sys, json
+"""Paper-trade a Pump.fun replay through its JSON-lines protocol."""
+import json
+import sys
 from collections import deque
 
-SOL = 10**9
+SOL = 1_000_000_000
+BPS = 10_000
+LOOKBACK = 24
+
+
+def quote_value(event, field, legacy):
+    value = event.get(field)
+    return int(event[legacy] if value is None else value)
+
+
+class TradeWindow:
+    def __init__(self):
+        self.trades = deque(maxlen=64)
+
+    def record(self, slot, event):
+        amount = quote_value(event, "quote_amount", "sol_amount")
+        reserve = quote_value(event, "virtual_quote_reserves", "virtual_sol_reserves")
+        if self.trades and slot - self.trades[-1][0] > LOOKBACK:
+            self.trades.clear()
+        self.trades.append((slot, event["user"], amount if event["is_buy"] else -amount, reserve))
+
+    def score(self, slot, mode):
+        while self.trades and slot - self.trades[0][0] > LOOKBACK:
+            self.trades.popleft()
+        if len(self.trades) < 5:
+            return None
+
+        first, last = self.trades[0], self.trades[-1]
+        if last[2] <= 0 or last[0] - first[0] < 3:
+            return None
+
+        buyers = {}
+        sold = recent_flow = 0
+        for trade_slot, wallet, amount, _ in self.trades:
+            if amount > 0:
+                buyers[wallet] = buyers.get(wallet, 0) + amount
+            else:
+                sold -= amount
+            if slot - trade_slot <= 6:
+                recent_flow += amount
+
+        bought = sum(buyers.values())
+        gain = (last[3] - first[3]) * BPS // max(1, first[3])
+        if mode == "flow":
+            if len(buyers) < 4 or bought < 800_000_000 or recent_flow <= 0:
+                return None
+            if sold * 5 > bought * 2 or max(buyers.values()) * 2 > bought:
+                return None
+            if not 120 <= gain <= 1500:
+                return None
+        elif mode == "dip":
+            if gain >= -100:
+                return None
+        elif gain < 120:
+            return None
+
+        confirmation = min(180, recent_flow * 180 // max(1, bought))
+        return min(len(buyers), 15) * 80 + gain + confirmation - sold * 500 // max(1, bought)
+
 
 class Bot:
     def __init__(self, hello, mode="flow"):
@@ -16,10 +75,52 @@ class Bot:
         self.sweep = -1
         self.stop = False
 
+    def mark_positions(self, slot, positions, marks):
+        """Return estimated liquidation value and exits ordered by urgency."""
+        total_value = 0
+        exits = []
+        active = {position["mint"] for position in positions}
+        self.held = {mint: state for mint, state in self.held.items() if mint in active}
+        for position in positions:
+            mint = position["mint"]
+            mark = marks.get(mint)
+            amount = int(position["token_amount"])
+            cost = int(position["cost_lamports"])
+            opened, peak = self.held.get(mint, (slot, cost))
+            if mark is None:
+                total_value += cost
+                continue
+
+            quote = int(mark["virtual_quote_reserves"])
+            tokens = int(mark["virtual_token_reserves"])
+            gross = quote * amount // (tokens + amount)
+            value = max(0, gross * (BPS - self.rate) // BPS - self.fee)
+            total_value += value
+            peak = max(peak, value)
+            self.held[mint] = opened, peak
+            if mint in self.pending:
+                continue
+
+            age = slot - opened
+            depleted = int(mark["real_token_reserves"]) == 0
+            stale = slot - int(mark["slot"]) > 35
+            hard_stop = value * 100 < 91 * cost
+            trail_percent = 88 if peak * 10 > 13 * cost else 92
+            trailing_stop = value * 100 < peak * trail_percent
+            stalled = age > 45 and value < cost
+            must_exit = depleted or stale or hard_stop or trailing_stop or stalled or age > 360
+            urgency = 0 if depleted or hard_stop else 1 if must_exit else 2
+            exits.append((urgency, value * BPS // max(cost, 1), mint, amount))
+
+        return total_value, sorted(exits)
+
     def step(self,b):
         s = int(b["slot"])
         if s >= self.sweep:
-            self.tape = {m:q for m,q in self.tape.items() if s-q[-1][0]<=80}
+            self.tape = {
+                mint: window for mint, window in self.tape.items()
+                if window.trades and s - window.trades[-1][0] <= 80
+            }
             self.cool = {m:t for m,t in self.cool.items() if t>s}
             self.sweep = s+100
         for f in b["fills"]:
@@ -41,38 +142,19 @@ class Bot:
                 touched.pop(m,None)
                 self.cool[m] = s+500
             elif e["event"]=="TradeEvent":
-                q = self.tape.get(m)
-                if q is None:
-                    q = self.tape[m] = deque(maxlen=64)
-                v = int(e.get("virtual_quote_reserves") or e["virtual_sol_reserves"])
-                r = int(e.get("real_quote_reserves") or e["real_sol_reserves"])
-                a = int(e.get("quote_amount") or e["sol_amount"])
-                q.append((s,e["user"],a if e["is_buy"] else -a,v))
-                touched[m] = r
+                window = self.tape.get(m)
+                if window is None:
+                    window = self.tape[m] = TradeWindow()
+                window.record(s, e)
+                touched[m] = quote_value(e, "real_quote_reserves", "real_sol_reserves")
         cash = int(b["account"]["cash_lamports"])
         pos = b["account"]["positions"]
         occupied = {p["mint"] for p in pos} | set(self.pending)
         free = cash - sum(self.pending.values()) - (len(occupied)+2)*self.fee
         marks = {x["mint"]:x for x in b["marks"]}
-        equity = cash
-        exits, orders = [], []
-        for p in pos:
-            m = p["mint"]
-            x = marks[m]
-            n,c = int(p["token_amount"]),int(p["cost_lamports"])
-            value = int(x["virtual_quote_reserves"])*n//(int(x["virtual_token_reserves"])+n)
-            value = max(0,value*(10000-self.rate)//10000-self.fee)
-            equity += value
-            start,peak = self.held.get(m,(s,c))
-            peak = max(peak,value)
-            self.held[m] = start,peak
-            if m in self.pending:
-                continue
-            trail = 88 if peak*10>13*c else 92
-            sell = (value*100<91*c or value*100<peak*trail or
-                    s-int(x["slot"])>35 or s-start>360 or
-                    (s-start>45 and value<c) or int(x["real_token_reserves"])==0)
-            exits.append((not sell,value*10000//max(c,1),m,n))
+        position_value, exits = self.mark_positions(s, pos, marks)
+        equity = cash + position_value
+        orders = []
         self.high = max(self.high,equity)
         self.stop |= equity*100 < self.high*82
         limit = self.caps["max_orders_per_batch"]
@@ -80,42 +162,25 @@ class Bot:
             orders.append(dict(side=side,mint=m,client_id=f"p{b['seq']}-{len(orders)}",
                                max_slippage_bps=slip,**{key:str(amount)}))
             self.pending[m] = amount+self.fee if side=="buy" else 0
-        for hold,_,m,n in sorted(exits):
-            if len(orders)<limit and (self.stop or not hold):
-                send(m,"sell","token_amount",n,1800 if hold or self.stop else 1200)
+        for urgency, _, mint, amount in exits:
+            if len(orders) == limit or (urgency == 2 and not self.stop):
+                break
+            slippage = 1800 if urgency == 0 or self.stop else 1200
+            send(mint, "sell", "token_amount", amount, slippage)
         room = min(limit-len(orders),self.caps["max_open_positions"]-len(occupied))
         if room>0 and not self.stop:
             signals = []
             for m,r in touched.items():
                 if m in occupied or self.cool.get(m,0)>s or r<2*SOL:
                     continue
-                q = self.tape[m]
-                while s-q[0][0]>24:
-                    q.popleft()
-                if len(q)<5 or q[-1][2]<=0 or s-q[0][0]<3:
+                score = self.tape[m].score(s, self.mode)
+                if score is None:
                     continue
-                buyers = {}
-                sold = 0
-                for _,u,a,_ in q:
-                    if a>0:
-                        buyers[u] = buyers.get(u,0)+a
-                    else:
-                        sold -= a
-                bought = sum(buyers.values())
-                gain = (q[-1][3]-q[0][3])*10000//max(1,q[0][3])
-                if self.mode=="flow":
-                    if (len(buyers)<4 or bought<800000000 or sold*5>bought*2
-                        or max(buyers.values())*2>bought or not 120<=gain<=1500):
-                        continue
-                elif self.mode=="dip":
-                    if gain>=-100:
-                        continue
-                elif gain<120:
-                    continue
-                score = min(len(buyers),15)*80 + gain - sold*500//max(1,bought)
                 signals.append((-(score+300*(len(self.seen)<40 and m not in self.seen)),m,r))
             for _,m,r in sorted(signals):
-                size = min(free-self.fee,equity//40,r*self.caps["max_order_bps_of_real_reserve"]//10000)
+                exposure = equity // (65 if self.mode == "flow" else 40)
+                reserve_limit = r * self.caps["max_order_bps_of_real_reserve"] // BPS
+                size = min(free - self.fee, exposure, reserve_limit)
                 if size<max(10000000,40*self.fee):
                     continue
                 send(m,"buy","quote_lamports",size,350)
